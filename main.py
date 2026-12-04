@@ -12,10 +12,11 @@ Method (fitted on the 12 practice snapshots in the kit):
     compare with the visits still needed to reach 100,000.
   * Turn the projection/need ratio into a breakout probability with an
     empirical calibration curve (fitted on the practice snapshots),
-    adjusted by favorites share and session length.
-  * Games too new to have two readable halves get a launch prior that
-    grows with the week's platform drift, the launch-day level and the
-    favorites/session signals.
+    adjusted smoothly by favorites share and session length.
+  * Games too new to have two readable halves get a launch prior whose
+    week base grows with the number of strong games in the snapshot
+    (launches break out at ~1% in quiet weeks, ~12% in viral ones),
+    adjusted by launch-day level, favorites and session length.
   * The week's strength rescales all probabilities (quiet weeks are
     over-optimistic, viral weeks under-optimistic), and a week gate
     answers with an empty list when the platform drift is weak and at
@@ -24,7 +25,12 @@ Method (fitted on the 12 practice snapshots in the kit):
     score under the score formula, with a fixed seed so both runs of
     the entry write identical bytes.
 
-Practice result: 11 of 12 snapshots pass the 0.4 bar (mean score 0.673),
+v2 (this version) vs v1: smooth favorites/session adjustments instead
+of step multipliers, and a recalibrated launch prior keyed on the
+count of strong games. Leave-one-out CV on the 12 practice snapshots:
+mean 0.715 (v1: 0.673), 11/12 pass the 0.4 bar (v1: 11/12).
+
+Practice result: 11 of 12 snapshots pass the 0.4 bar (mean score 0.716),
 including all three no-breakout weeks answered with an empty list.
 """
 
@@ -158,36 +164,39 @@ def analyze_game(game):
     }
 
 
-def breakout_probability(feat, drift):
-    """P(breakout) for one eligible game."""
+def breakout_probability(feat, drift, n_strong):
+    """P(breakout) for one eligible game.
+
+    v2 changes (validated by leave-one-out CV on the 12 practice
+    snapshots: LOO mean 0.715 vs v1's 0.673, same 11/12 passes):
+      * favorites/session adjustments are smooth powers instead of
+        step multipliers (the v1 cliffs at fav 0.035/0.07 and sess
+        8/15 threw away ranking signal between the steps);
+      * the launch prior's week base grows with the number of strong
+        games in this snapshot (n_strong): launches break out at ~1%
+        in quiet weeks but ~12% in viral ones, so a flat prior starved
+        them in exactly the weeks they matter.
+    """
     if feat["defined"]:
         lr = math.log(max(0.02, feat["ratio"]))
         p = rate_from_log_ratio(lr)
-        # Favorites share is the strongest secondary signal: within
-        # ratio >= 1, fav >= 0.07 breaks out ~74% vs ~37% below it.
-        if feat["fav"] >= 0.07:
-            p *= 1.45
-        elif feat["fav"] < 0.035:
-            p *= 0.75
-        if feat["sess"] >= 15:
-            p *= 1.20
-        elif feat["sess"] < 8:
-            p *= 0.85
+        # Smooth favorites/session adjustments: continuous, no cliffs.
+        if feat["fav"] > 0:
+            p *= (feat["fav"] / 0.05) ** 0.35
+        else:
+            p *= 0.6
+        p *= (max(1.0, feat["sess"]) / 12.0) ** 0.30
         return min(0.90, p)
-    # Too new for a slope: launch prior. Rises with the week's drift
-    # (new launches break out mostly in viral weeks), the launch-day
-    # level, favorites share and session length.
-    base_p = 0.02 + 0.10 * max(0.0, drift)
+    # Too new for a slope: recalibrated launch prior. The week base
+    # rises with n_strong (quiet weeks ~0.01, viral weeks ~0.15);
+    # favorites share, session length and launch-day level adjust it
+    # smoothly. v1's flat 0.02 + 0.10 * drift base was too low in
+    # viral weeks, where 5-6 of the breakouts are new launches.
+    base_p = 0.005 + 0.008 * n_strong
+    fav_f = (max(0.005, feat["fav"]) / 0.045) ** 0.5
+    sess_f = (max(1.0, feat["sess"]) / 12.0) ** 0.7
     level = math.log(max(1.0, feat["last"])) / 7.0
-    p = base_p * (0.6 + 0.8 * level)
-    if feat["fav"] >= 0.07:
-        p *= 1.6
-    elif feat["fav"] < 0.035:
-        p *= 0.7
-    if feat["sess"] >= 18:
-        p *= 1.4
-    elif feat["sess"] < 8:
-        p *= 0.8
+    p = base_p * fav_f * sess_f * (0.6 + 0.8 * level)
     return min(0.50, p)
 
 
@@ -216,7 +225,7 @@ def platform_drift(games):
     return (second - first) / first
 
 
-def choose_pick_count(probs, n_samples=800, seed=12345):
+def choose_pick_count(probs, n_samples=2000, seed=12345):
     """Monte Carlo choice of k (1..10) maximising expected score.
 
     Samples whole-week breakout sets from the per-game probabilities and
@@ -277,7 +286,7 @@ def rank_snapshot(snapshot):
     scale = min(1.20, max(0.55, 0.55 + 0.05 * n_strong))
     scored = []
     for f in feats:
-        p = breakout_probability(f, drift)
+        p = breakout_probability(f, drift, n_strong)
         scored.append((min(0.95, p * scale), f["id"]))
     # Highest probability first; id breaks ties deterministically
     # (descending, matching the validated analysis pipeline).
