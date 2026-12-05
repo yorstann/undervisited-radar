@@ -1,29 +1,50 @@
-"""Undervisited Radar: rank the games most likely to break out to 100k visits.
+#!/usr/bin/env python3
+"""Undervisited Radar v4: rank the Roblox games most likely to pass 100,000
+visits within 30 days after a snapshot.
 
-Method (see README for the full description):
-  1. For each eligible game (< 25,000 visits) fit a log-linear slope to each
-     half of its 14 daily counts, capping one-day spikes at 3x the median.
-     The sustained rate is the smaller of the two half-slopes: a late-only
-     jump is a fading spike, not growth.
-  2. Project 30 days forward from the median of the last 7 days at that
-     sustained rate (geometric sum) and divide by the visits still needed
-     to reach 100,000. That ratio goes through an empirical calibration
-     curve fitted on the 12 public practice snapshots.
-  3. Smooth favorites-share and session-length adjustments (continuous
-     powers, no step cliffs).
-  4. New launches (fewer than 14 days of history) get a launch prior whose
-     week base grows with the number of strong games in the snapshot:
-     base = 0.005 + 0.008 * n_strong.
-  5. Week-strength rescale: probabilities are rescaled so their sum equals
-     the expected number of breakouts for the week (0.7 * n_strong).
-     A week gate answers with an empty list when the platform drift is
-     near zero (a no-breakout week).
-  6. The pick count (1-10) is chosen by seeded Monte Carlo expected score
-     under the competition's scoring formula (2000 samples).
+Reads one snapshot from /input/<id>.in, writes {"ranked": [...]} (at most 10
+eligible game ids, likeliest first) to /output/<id>.out. Python 3.13 standard
+library only, deterministic, no network.
 
-Reads one snapshot from the input directory (/input/<id>.in by default) and
-writes {"ranked": [...]} to the output directory (/output/<id>.out).
-Python 3.13 standard library only. Deterministic: all randomness is seeded.
+Method
+------
+1.  Sustained growth from non-zero days only.  For each eligible game
+    (<25,000 visits) take the days with visits > 0 -- a game released fewer
+    than 14 days ago has zeros before its release, and those zeros say
+    nothing about its growth.  Fit a log-linear slope to each half of the
+    non-zero days (one-day spikes capped at 3x the median); the sustained
+    rate is the smaller of the two half-slopes, capped at 15%/day.  With
+    fewer than 4 non-zero days there is no second half, so the slope is fit
+    over all of them.
+2.  Projection vs need.  Project 30 days forward from the median of the
+    last up-to-3 non-zero daily counts at the sustained rate (geometric
+    sum) and divide by the visits still needed to reach 100,000.  That
+    ratio is the game's "nz-ratio".
+3.  Separate calibration for launches and older games.  The same nz-ratio
+    means something different for a 2-day-old launch than for a 14-day
+    grower, so each group has its own empirical ratio -> probability curve,
+    fitted on the 12 public practice snapshots (Laplace-smoothed binned
+    breakout rates):
+      launches:    low until a ratio of ~1, ~15% at 1-2, ~17% at 2-5
+      older games: ~2% below 0.5, ~6% at 0.5-1, ~37% at 1-2, ~47% at 2-5
+    A launch's probability is also capped by how many non-zero days it
+    has (1 day: 0.08, 2 days: 0.10, 3 days: 0.12, 4+: 0.20, and 0.24 after
+    the quality adjustment): two days of data cannot support a 40%
+    breakout claim, however steep they look.
+4.  Staying power.  Favorites share and session length adjust the
+    probability (square-root powers around the typical 0.05 share and
+    13.5 minutes, clamped to [0.33, 3]).
+5.  Week sense.  Probabilities are rescaled so their sum equals the
+    expected number of breakouts for the week (0.7 x the number of strong
+    games), where a strong game is one with nz-ratio >= 1 on at least 4
+    non-zero days -- counting 2-day launches as strong inflates the week
+    and makes the program over-pick.  Platform drift (the log-linear slope
+    of the whole platform's summed daily visits) gates no-breakout weeks:
+    when drift is near zero the answer is the empty list, the only passing
+    answer there.
+6.  How many to pick.  The pick count (1-10) maximises the expected score
+    under the competition's scoring formula, by seeded Monte Carlo
+    (1000 samples, fixed seed) over the ranked probabilities.
 """
 
 import json
@@ -32,215 +53,209 @@ import os
 import random
 import sys
 
-# --- empirical calibration curve, fitted on the 12 practice snapshots ---
-# (log-ratio centre, breakout rate). Log-linear interpolation between
-# centres; flat outside the ends. Breakout rate stays low (1-8%) below a
-# ratio of 1, jumps to ~32% at ratio 1-1.5, and saturates near 33-57%.
-CAL_POINTS = [
-    (0.03, 0.010),
-    (0.17, 0.029),
-    (0.42, 0.036),
-    (0.77, 0.079),
-    (1.22, 0.320),
-    (1.94, 0.333),
-    (3.54, 0.318),
-    (10.0, 0.565),
+# Empirical nz-ratio -> breakout-probability curves, fitted on the 12 public
+# practice snapshots (binned rates, Laplace-smoothed toward the base rate).
+LAUNCH_KNOTS = [
+    (0.0, 0.014818), (0.1, 0.021169), (0.35, 0.065871), (0.75, 0.009321),
+    (1.5, 0.152445), (3.5, 0.171232), (10.0, 0.023969),
+]
+OLDER_KNOTS = [
+    (0.0, 0.003270), (0.1, 0.004672), (0.35, 0.021349), (0.75, 0.063979),
+    (1.5, 0.370706), (3.5, 0.474967), (10.0, 0.119896),
 ]
 
-# Sustained growth above 15%/day for 30 straight days is not realistic:
-# the simulation's growth saturates. Capping the rate keeps the
-# projection honest for small-base rockets.
-RATE_CAP = 0.15
+# Launch probability caps by number of non-zero days (1, 2, 3, 4+).
+LAUNCH_CAPS = (0.08, 0.10, 0.12, 0.20)
+LAUNCH_CAP_AFTER_QUALITY = 0.24
 
-LAUNCH_BASE_A = 0.005
-LAUNCH_BASE_B = 0.008
-EXPECTED_PER_STRONG = 0.7
-MC_SAMPLES = 2000
-MC_SEED = 20261204
-MAX_PICKS = 10
+SLOPE_CAP = 0.15
+SLOPE_FLOOR = -0.5
+TARGET_VISITS = 100000
+ELIGIBLE_BELOW = 25000
+FORECAST_DAYS = 30
+RESCALE_FACTOR = 0.7
+MC_SAMPLES = 1000
+MC_SEED = 20261205
 
 
-def log_slope(values):
-    """Log-linear slope of a sequence, one-day spikes capped at 3x median."""
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    med = ordered[len(ordered) // 2]
-    cap = 3.0 * max(med, 1.0)
-    xs = [math.log(max(min(v, cap), 1.0)) for v in values]
+def loglin_slope(xs, ys):
+    """Least-squares slope of log(y) on x."""
     n = len(xs)
-    mx = (n - 1) / 2.0
-    my = sum(xs) / n
-    num = sum((i - mx) * (x - my) for i, x in enumerate(xs))
-    den = sum((i - mx) * (i - mx) for i in range(n))
-    return num / den if den else 0.0
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def median(values):
+def game_features(game):
+    """nz-ratio and friends for one eligible game, or None if it has no
+    non-zero day at all."""
+    daily = game["daily_visits"]
+    nz = [(i, v) for i, v in enumerate(daily) if v > 0]
+    if not nz:
+        return None
+    values = [v for _, v in nz]
     ordered = sorted(values)
-    n = len(ordered)
-    if n == 0:
-        return 0.0
-    if n % 2:
-        return float(ordered[n // 2])
-    return (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+    median = ordered[len(ordered) // 2]
+    cap = 3.0 * median if median > 0 else float("inf")
+    capped = [(i, min(v, cap)) for i, v in nz]
+    n = len(capped)
+    logvals = [math.log(v) for _, v in capped]
+    if n >= 4:
+        half = n // 2
+        s1 = loglin_slope([i for i, _ in capped[:half]], logvals[:half])
+        s2 = loglin_slope([i for i, _ in capped[half:]], logvals[half:])
+        slope = min(s1, s2)
+    else:
+        slope = loglin_slope([i for i, _ in capped], logvals)
+    slope = max(SLOPE_FLOOR, min(SLOPE_CAP, slope))
+    last = sorted(v for _, v in capped[-3:])
+    base = last[len(last) // 2]
+    if slope != 0:
+        proj = base * (((1.0 + slope) ** FORECAST_DAYS - 1.0) / slope)
+    else:
+        proj = base * float(FORECAST_DAYS)
+    need = TARGET_VISITS - game["visits"]
+    ratio = proj / need if need > 0 else 0.0
+    visits = game["visits"]
+    fav = game["favorites"] / visits if visits else 0.0
+    return {
+        "ratio": ratio,
+        "fav": fav,
+        "sess": game["avg_session_min"],
+        "launch": game["days_since_release"] < 14,
+        "nz": n,
+    }
 
 
-def project_30d(base, rate):
-    """Total visits over the next 30 days if daily visits grow at `rate`."""
-    if base <= 0:
-        return 0.0
-    if rate > 1e-9:
-        return base * (math.exp(rate * 30.0) - 1.0) / rate
-    if rate < -1e-9:
-        return base * (1.0 - math.exp(rate * 30.0)) / (-rate)
-    return base * 30.0
-
-
-def calibrate(ratio):
-    """Breakout probability for a projection/need ratio (log-interpolated)."""
-    if ratio <= CAL_POINTS[0][0]:
-        return CAL_POINTS[0][1]
-    if ratio >= CAL_POINTS[-1][0]:
-        return CAL_POINTS[-1][1]
-    lr = math.log(ratio)
-    for (x0, y0), (x1, y1) in zip(CAL_POINTS, CAL_POINTS[1:]):
-        if x0 <= ratio <= x1:
-            lx0, lx1 = math.log(x0), math.log(x1)
-            t = (lr - lx0) / (lx1 - lx0) if lx1 > lx0 else 0.0
+def calibrate(ratio, knots):
+    """Piecewise-linear interpolation over the (ratio, probability) knots."""
+    if ratio <= knots[0][0]:
+        return knots[0][1]
+    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+        if ratio <= x1:
+            t = (ratio - x0) / (x1 - x0)
             return y0 + t * (y1 - y0)
-    return CAL_POINTS[-1][1]
+    return knots[-1][1]
 
 
-def quality_factor(game):
-    """Smooth favorites-share / session-length adjustment, no cliffs.
-
-    Practice bins: breakout rate rises ~4x from fav-share <0.03 to
-    0.07-0.10 and ~5x from sessions <8 min to >20 min, then flattens.
-    Exponent 0.7 with per-factor caps keeps the adjustment mild so it
-    cannot swamp the ratio signal.
-    """
-    fav_share = game["favorites"] / max(game["visits"], 1)
-    fav = min(1.6, (fav_share / 0.05) ** 0.7)
-    sess = min(1.6, (game["avg_session_min"] / 13.5) ** 0.7)
-    factor = fav * sess
-    return max(0.4, min(2.0, factor))
+def platform_drift(games):
+    """Log-linear slope of the platform's summed daily visits."""
+    length = max((len(g["daily_visits"]) for g in games), default=0)
+    if length < 2:
+        return 0.0
+    totals = [0] * length
+    for g in games:
+        for i, v in enumerate(g["daily_visits"]):
+            totals[i] += v
+    return loglin_slope(list(range(length)), [math.log(max(t, 1)) for t in totals])
 
 
-def analyse(game):
-    """Per-game features: sustained rate, projection/need ratio, launch flag."""
-    dv = game["daily_visits"]
-    half = len(dv) // 2
-    s1 = log_slope(dv[:half])
-    s2 = log_slope(dv[half:])
-    rate = min(s1, s2, RATE_CAP)
-    base = median(dv[-7:])
-    need = max(100000 - game["visits"], 1)
-    ratio = project_30d(base, rate) / need
-    nonzero = sum(1 for v in dv if v > 0)
-    is_launch = nonzero < 14
-    return rate, ratio, is_launch
-
-
-def rank_weights(n):
-    return [1.0 / math.log2(i + 2) for i in range(n)]
-
-
-def choose_pick_count(probs, rng):
-    """Pick count 1..10 maximising Monte Carlo expected score."""
-    weights = rank_weights(MAX_PICKS)
-    prefix = []
-    total = 0.0
-    for w in weights:
-        total += w
-        prefix.append(total)
-    expected = [0.0] * MAX_PICKS
+def pick_count(probs, samples=MC_SAMPLES, seed=MC_SEED):
+    """Pick count 1..10 maximising expected score under the competition's
+    formula, by seeded Monte Carlo with common random numbers."""
     n = len(probs)
-    for _ in range(MC_SAMPLES):
-        br = [rng.random() < p for p in probs]
-        n_br = sum(br)
-        denom_n = min(n_br, MAX_PICKS)
-        earned = 0.0
-        for k in range(MAX_PICKS):
-            if k < n and br[k]:
-                earned += weights[k]
-            denom = prefix[max(k + 1, denom_n) - 1]
-            expected[k] += earned / denom
-    best_k = 1
-    best_v = expected[0]
-    for k in range(1, MAX_PICKS):
-        if expected[k] > best_v + 1e-9:
-            best_v = expected[k]
-            best_k = k + 1
+    kmax = min(10, n)
+    if kmax <= 1:
+        return kmax
+    rng = random.Random(seed)
+    weights = [1.0 / math.log2(i + 2) for i in range(10)]
+    den = [0.0] * 11
+    for m in range(1, 11):
+        den[m] = den[m - 1] + weights[m - 1]
+    draws = []
+    for _ in range(samples):
+        hits = 0
+        run = 0.0
+        cnum = [0.0] * 10
+        for j, p in enumerate(probs):
+            hit = rng.random() < p
+            if hit:
+                hits += 1
+                if j < 10:
+                    run += weights[j]
+            if j < 10:
+                cnum[j] = run
+        draws.append((hits, cnum))
+    best_k, best_e = 1, -1.0
+    for k in range(1, kmax + 1):
+        total = 0.0
+        for hits, cnum in draws:
+            if hits == 0:
+                continue
+            m = k if k > hits else hits
+            if m > 10:
+                m = 10
+            total += cnum[k - 1] / den[m]
+        expected = total / samples
+        if expected > best_e + 1e-12:
+            best_e, best_k = expected, k
     return best_k
 
 
-def forecast(snapshot):
-    games = snapshot.get("games", [])
-    eligible = [g for g in games if g["visits"] < 25000]
-    if not eligible:
+def rank(snapshot):
+    games = snapshot["games"]
+    scored = []
+    for game in games:
+        if game["visits"] >= ELIGIBLE_BELOW:
+            continue
+        feat = game_features(game)
+        if feat is None:
+            continue
+        if feat["launch"]:
+            p = calibrate(feat["ratio"], LAUNCH_KNOTS)
+            bucket = 0 if feat["nz"] <= 1 else 1 if feat["nz"] == 2 else \
+                2 if feat["nz"] == 3 else 3
+            p = min(p, LAUNCH_CAPS[bucket])
+        else:
+            p = calibrate(feat["ratio"], OLDER_KNOTS)
+        quality = ((feat["fav"] / 0.05) ** 0.5 *
+                   (feat["sess"] / 13.5) ** 0.5)
+        quality = max(0.33, min(3.0, quality))
+        p = max(0.001, min(0.95, p * quality))
+        if feat["launch"]:
+            p = min(p, LAUNCH_CAP_AFTER_QUALITY)
+        scored.append((game["id"], p, feat["ratio"], feat["nz"]))
+    if not scored:
         return []
-
-    # Platform drift: log-linear slope of the whole platform's daily totals
-    # (over the days every game in the snapshot has; the brief example has
-    # only 7 daily counts per game).
-    ndays = min(len(g["daily_visits"]) for g in games)
-    totals = [sum(g["daily_visits"][d] for g in games) for d in range(ndays)]
-    drift = log_slope(totals)
-
-    feats = []
-    for g in eligible:
-        rate, ratio, is_launch = analyse(g)
-        feats.append((g, rate, ratio, is_launch))
-    n_strong = sum(1 for _, _, ratio, _ in feats if ratio >= 1.0)
-
-    # Week gate: a near-zero drift week with at most one strong game is a
-    # no-breakout week; the only passing answer is the empty list.
+    n_strong = sum(1 for _, _, r, nz in scored if r >= 1.0 and nz >= 4)
+    drift = platform_drift(games)
     if drift < 0.01 or (drift < 0.017 and n_strong <= 1):
         return []
-
-    launch_base = LAUNCH_BASE_A + LAUNCH_BASE_B * n_strong
-    probs = []
-    for g, rate, ratio, is_launch in feats:
-        # A launch has too little history for its own ratio to mean much,
-        # so it takes the launch prior -- but a launch already growing
-        # steeply keeps half its ratio-based probability as a floor.
-        p = calibrate(ratio)
-        if is_launch:
-            p = max(launch_base, 0.5 * p)
-        probs.append(p * quality_factor(g))
-
-    # Week-strength rescale: expected breakouts for the week.
-    total_p = sum(probs)
-    if total_p > 0:
-        target = EXPECTED_PER_STRONG * n_strong
-        factor = target / total_p
-        probs = [min(0.8, p * factor) for p in probs]
-
-    order = sorted(range(len(eligible)), key=lambda i: -probs[i])
-    ranked_probs = [probs[i] for i in order]
-    rng = random.Random(MC_SEED)
-    k = choose_pick_count(ranked_probs, rng)
-    return [eligible[i]["id"] for i in order[:k]]
+    total = sum(p for _, p, _, _ in scored)
+    if n_strong > 0 and total > 0:
+        target = RESCALE_FACTOR * n_strong
+        scored = [(i, p * target / total, r, nz) for i, p, r, nz in scored]
+    scored.sort(key=lambda t: (-t[1], t[0]))
+    probs = [p for _, p, _, _ in scored]
+    k = pick_count(probs)
+    return [gid for gid, _, _, _ in scored[:k]]
 
 
-def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    if not names:
-        return 1
-    name = names[0]
-    case_id = name[:-3]
-    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as f:
-        snapshot = json.load(f)
-    ranked = forecast(snapshot)
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, case_id + ".out"), "w", encoding="utf-8") as f:
-        json.dump({"ranked": ranked}, f)
-        f.write("\n")
+def main(argv):
+    if len(argv) >= 3:
+        in_path, out_path = argv[1], argv[2]
+    else:
+        in_dir = "/input"
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+        if not names:
+            return 1
+        in_path = os.path.join(in_dir, names[0])
+        case_id = names[0][:-3]
+        out_path = os.path.join("/output", case_id + ".out")
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    picks = rank(snapshot)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump({"ranked": picks}, fh)
+        fh.write("\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))
