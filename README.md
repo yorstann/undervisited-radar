@@ -70,13 +70,13 @@ Python 3.13 standard library only, deterministic, ~0.1 s per case.
 |------|------|-------|-|------|------|-------|
 | ex1 | example | **1.000** | | p07 | viral | 0.629 |
 | p01 | quiet | 0.613 | | p08 | viral | 0.792 |
-| p02 | quiet | 1.000 | | p09 | viral | 0.556 |
+| p02 | quiet | 1.000 | | p09 | viral | 0.568 |
 | p03 | quiet | 0.765 | | p10 | no-breakout | 1.000 |
 | p04 | normal | 0.723 | | p11 | no-breakout | 1.000 |
 | p05 | normal | 0.637 | | p12 | no-breakout | 1.000 |
-| p06 | normal | 0.527 | | **mean** | | **0.770** |
+| p06 | normal | 0.527 | | **mean** | | **0.771** |
 
-**12/12 practice snapshots pass (v4: 0.748).** Leave-one-week-out check on
+**12/12 practice snapshots pass (v6: 0.770, v4: 0.748).** Leave-one-week-out check on
 the fitted calibration curves: mean 0.770 (v4: 0.718) -- the gain is real,
 not in-sample fitting: every design choice above was kept only if it also
 beat v4 on held-out weeks. What did NOT make it in, though the pooled

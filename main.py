@@ -38,11 +38,14 @@ Method (constants fitted on the 12 public practice snapshots):
    (ratio >= 1 on 4+ non-zero days) the week is viral: 11-18 games break
    out and 10 slots are fought over by the top ~20 candidates, so ranking
    inside a ratio bin matters.  There the binned curve is replaced by
-   log-linear interpolation between bin centres, and the young-launch
-   caps are relaxed 4x (a strong young launch deserves a slot when that
-   many games break out).  In quiet/normal weeks the binned curve and
-   the strict caps stay, because one wrong young launch costs far more
-   when only 2-4 games break out.
+   log-linear interpolation between bin centres in log-probability:
+   the ratio axis is already logarithmic, so interpolating the
+   probabilities geometrically (rather than linearly) keeps the curve
+   consistent across bins whose rates differ by an order of magnitude,
+   and the young-launch caps are relaxed 4x (a strong young launch
+   deserves a slot when that many games break out).  In quiet/normal
+   weeks the binned curve and the strict caps stay, because one wrong
+   young launch costs far more when only 2-4 games break out.
 7. Week sense.  Probabilities are rescaled so their sum equals the
    expected number of breakouts for the week (0.7 x n_strong).  When the
    platform drift (log-linear slope of the platform's summed daily
@@ -55,7 +58,7 @@ Method (constants fitted on the 12 public practice snapshots):
    than picking 10; in a viral week, picking 10 is right.
 
 Practice results (kit checker, bar 0.4; ex1 must score 1.000): mean
-0.770 over p01-p12 (v4: 0.748), 12/12 pass.  Leave-one-week-out check
+0.771 over p01-p12 (v6: 0.770, v4: 0.748), 12/12 pass.  Leave-one-week-out check
 on the fitted curves: mean 0.770 (v4: 0.718).
 """
 
@@ -182,7 +185,13 @@ def curve_prob(group, ratio, viral):
             t = (lr - math.log(CENTERS[i])) / (
                 math.log(CENTERS[i + 1]) - math.log(CENTERS[i])
             )
-            return probs[i] * (1.0 - t) + probs[i + 1] * t
+            # Geometric (log-probability) interpolation: the ratio axis is
+            # logarithmic, so blending log-probabilities keeps the curve
+            # consistent across bins whose rates differ by 10x or more.
+            return math.exp(
+                math.log(max(probs[i], 1e-9)) * (1.0 - t)
+                + math.log(max(probs[i + 1], 1e-9)) * t
+            )
     return probs[-1]
 
 
@@ -249,7 +258,10 @@ def rank_snapshot(snapshot):
         return []
 
     # Platform drift: log-linear slope of the platform's summed daily visits.
-    n_days = len(games[0]["daily_visits"])
+    # Use the longest series in the snapshot: if any game carried a longer
+    # history than the first game, sizing totals from games[0] would crash
+    # (or silently drop days) on the longer series.
+    n_days = max(len(g["daily_visits"]) for g in games)
     totals = [0] * n_days
     for g in games:
         for j, v in enumerate(g["daily_visits"]):
