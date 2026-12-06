@@ -1,221 +1,247 @@
 #!/usr/bin/env python3
-"""Undervisited Radar v6: rank the Roblox games under 25,000 visits most
-likely to pass 100,000 visits within the next 30 days.
+"""Undervisited Radar v7 — breakout forecaster, written from scratch.
 
-Reads every /input/<id>.in snapshot and writes /output/<id>.out as
-{"ranked": [...]}, at most 10 ids, likeliest first (empty list allowed).
-Python 3.13 standard library only, fully deterministic, ~0.1 s per case.
+Reads one simulated Roblox snapshot from /input/<id>.in and writes a ranked
+shortlist of at most 10 eligible game ids (visits < 25,000) to
+/output/<id>.out: the games most likely to pass 100,000 visits within the
+30 days after the snapshot, likeliest first.
 
-Method (constants fitted on the 12 public practice snapshots):
-1. Spike-capped growth.  For each eligible game, take its non-zero daily
-   counts, cap each at 3x their median (one-day wonders do not set the
-   level or the slope), then fit log-linear slopes to each half and to
-   the whole series.  The sustained rate is the smaller half-slope,
-   except for games with fewer than 6 non-zero days, where the two halves
-   are 1-3 points each and pure noise: there the whole-series slope is
-   used instead.  Rates are capped at 15%/day.
-2. Projection vs need.  Project 30 days forward from the median of the
-   last up-to-3 capped counts at the sustained rate (geometric sum) and
-   divide by the visits still needed to reach 100,000.  That is the
-   game's ratio.
-3. Separate calibration per age group.  The same ratio means something
-   different for a 1-day launch than for a 14-day grower, so each group
-   (non-launch, and launches with 1, 2, 3-5, or 6+ non-zero days) has its
-   own empirical ratio -> probability curve: Laplace-smoothed binned
-   breakout rates, non-decreasing in ratio, except that a young launch
-   with ratio >= 5 is a two-day wonder whose slope cannot sustain itself,
-   so its top bin keeps its own (low) smoothed rate instead of being
-   forced up.
-4. Staying power.  A smooth favorites-share / session-length factor:
-   sqrt((fav share / 0.05) * (session / 13.5 min)), clamped to
-   [0.33, 3].  Quality separates breakouts at every ratio in every kind
-   of week, but it never overrides the ratio signal on its own.
-5. Young launches are capped, not trusted.  A launch's probability is
-   capped by its number of non-zero days (1 day: 0.08, 2 days: 0.10,
-   3 days: 0.12, 4+: 0.24).  Two days like [955, 1176] look like a 5x
-   ratio but break out only ~1 time in 8.
-6. Viral weeks are different.  When at least 12 games are strong
-   (ratio >= 1 on 4+ non-zero days) the week is viral: 11-18 games break
-   out and 10 slots are fought over by the top ~20 candidates, so ranking
-   inside a ratio bin matters.  There the binned curve is replaced by
-   log-linear interpolation between bin centres in log-probability:
-   the ratio axis is already logarithmic, so interpolating the
-   probabilities geometrically (rather than linearly) keeps the curve
-   consistent across bins whose rates differ by an order of magnitude,
-   and the young-launch caps are relaxed 4x (a strong young launch
-   deserves a slot when that many games break out).  In quiet/normal
-   weeks the binned curve and the strict caps stay, because one wrong
-   young launch costs far more when only 2-4 games break out.
-7. Week sense.  Probabilities are rescaled so their sum equals the
-   expected number of breakouts for the week (0.7 x n_strong).  When the
-   platform drift (log-linear slope of the platform's summed daily
-   visits) is near zero, the week is a no-breakout week and the answer is
-   the empty list -- the only passing answer there.
-8. How many to pick.  The pick count (1-10) is chosen by exact expected
-   score under the competition's scoring formula: enumerate every
-   outcome of the top 10 picks and model the breakouts outside them as
-   Poisson.  In a quiet week with 2 breakouts, picking 2 scores far more
-   than picking 10; in a viral week, picking 10 is right.
+Method (fitted on the 12 public practice snapshots, 2,325 eligible games,
+68 breakouts; leave-one-week-out mean 0.744):
+  * Adequacy ratio: project 30 days forward geometrically from the median
+    of the last 3 non-zero daily counts, at the daily growth rate, divided
+    by the visits still needed to reach 100,000.  The rate is the full
+    log-linear slope for young games (4 or fewer non-zero days, where a
+    split-half slope is noise) and the smaller of the two half-slopes for
+    older games (a game is only as strong as its weaker half).  Rates are
+    capped at 0.15/day.
+  * Empirical cell table: the ratio band, the share of day-to-day rises,
+    and the young/old split map to a breakout rate, smoothed toward the
+    global rate.  First-day launches get their own table (first-day
+    visits x favorites share); one-day wonders that already faded get a
+    flat near-zero rate.
+  * Held-surge lift: a game whose daily peak is at least twice its median
+    and whose recent level still holds most of that peak gets its
+    probability lifted toward the held-surge cell rate.
+  * Quality: favorites share and session length nudge the probability up
+    or down, with tight caps so quality never swamps the growth signal.
+  * Week gate: when the whole platform's daily visits drift is below
+    0.01 the week is a no-breakout week and the answer is empty.
+  * Week rescale: probabilities are rescaled so their sum matches the
+    breakout count predicted from the probability sum and the drift.
+  * Pick count: 1..10 picks are compared by exact expected score under a
+    Poisson model of the breakouts left outside the list, and the best
+    count wins.
 
-Practice results (kit checker, bar 0.4; ex1 must score 1.000): mean
-0.771 over p01-p12 (v6: 0.770, v4: 0.748), 12/12 pass.  Leave-one-week-out check
-on the fitted curves: mean 0.770 (v4: 0.718).
+Deterministic: no randomness, no clock, no network, stdlib only.
 """
 
 import json
 import math
 import os
 
-INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+# --- fitted constants (12 public practice snapshots) -----------------------
+GLOBAL_RATE = 0.0292
+SLOPE_CAP = 0.15
+GATE_DRIFT = 0.01
+SURGE_WEIGHT = 0.3
+SMOOTH_K = 0.75
 
-# Ratio-bin edges and the (geometric) bin centres used for interpolation.
-EDGES = [0.0, 0.05, 0.2, 0.5, 1.0, 2.0, 5.0, float("inf")]
-CENTERS = [0.025, 0.125, 0.35, 0.75, 1.5, 3.5, 10.0]
-
-# Fitted ratio -> probability curves per age group (see module docstring).
-# Bins: [0,.05) [.05,.2) [.2,.5) [.5,1) [1,2) [2,5) [5,inf).
-TABLE = {
-    "NL":  [0.002071, 0.006686, 0.030964, 0.061749, 0.388442, 0.504974, 0.504974],
-    "L1":  [0.026627, 0.070513, 0.299595, 0.299595, 0.299595, 0.299595, 0.115385],
-    "L2":  [0.012658, 0.012658, 0.012658, 0.015190, 0.015190, 0.179325, 0.020713],
-    "L35": [0.007600, 0.017108, 0.023887, 0.033316, 0.125889, 0.224527, 0.033251],
-    "L6":  [0.013980, 0.013980, 0.013980, 0.013980, 0.277354, 0.277354, 0.026718],
+# Grower table: (ratio band, up band, young band) -> breakout probability.
+# Ratio bands: 0:<0.5, 1:[0.5,1), 2:[1,2), 3:[2,5), 4:>=5.
+# Up bands: 0:<0.5, 1:[0.5,0.65), 2:>=0.65.  Young band: 0:<=4 non-zero
+# days, 1:more.  Smoothed toward GLOBAL_RATE with k=0.75.
+GROWER = {
+    (0, 0, 0): 0.0131, (0, 0, 1): 0.0027, (0, 1, 0): 0.0223,
+    (0, 1, 1): 0.0159, (0, 2, 0): 0.0006, (0, 2, 1): 0.0095,
+    (1, 0, 0): 0.0038, (1, 0, 1): 0.0009, (1, 1, 0): 0.0020,
+    (1, 1, 1): 0.0637, (1, 2, 0): 0.0545, (1, 2, 1): 0.0413,
+    (2, 0, 0): 0.0080, (2, 0, 1): 0.0032, (2, 1, 0): 0.0046,
+    (2, 1, 1): 0.5151, (2, 2, 0): 0.1371, (2, 2, 1): 0.3910,
+    (3, 0, 0): 0.0292, (3, 0, 1): 0.0292, (3, 1, 0): 0.0058,
+    (3, 1, 1): 0.3154, (3, 2, 0): 0.2769, (3, 2, 1): 0.5581,
+    (4, 0, 0): 0.0125, (4, 0, 1): 0.0292, (4, 1, 0): 0.0292,
+    (4, 1, 1): 0.0292, (4, 2, 0): 0.0032, (4, 2, 1): 0.5256,
 }
-GLOB = 0.029247  # overall breakout rate on the practice snapshots
 
-LAUNCH_CAP = {1: 0.08, 2: 0.10, 3: 0.12}  # 4+ non-zero days: 0.24
-LAUNCH_CAP_REST = 0.24
-VIRAL_NSTRONG = 12   # >= this many strong games => viral week
-VIRAL_CAP_MULT = 4.0
-DRIFT_GATE = 0.01     # below this platform drift => no-breakout week
-RESCALE = 0.7         # expected breakouts = RESCALE * n_strong
-MAX_RATE = 0.15       # sustained daily growth rate cap
-SPIKE_CAP = 3.0       # one-day counts capped at this x the median
+# First-day table: (first-day visits band, favorites band) -> probability.
+# Visits bands: 0:<300, 1:[300,800), 2:>=800.  Favorites bands: 0:<0.05,
+# 1:>=0.05.  Smoothed toward GLOBAL_RATE with k=0.75.
+FIRSTDAY = {
+    (0, 0): 0.0015, (0, 1): 0.0693, (1, 0): 0.0046,
+    (1, 1): 0.1319, (2, 0): 0.0951, (2, 1): 0.8058,
+}
+
+# Held-surge table: (peak band, hold band) -> probability.  Peak bands:
+# 1:[2,3), 2:>=3 times the median day.  Hold bands: 2:[0.7,0.9),
+# 3:>=0.9 of the peak.  Smoothed toward GLOBAL_RATE with k=0.75.
+SURGE = {
+    (1, 2): 0.1697, (1, 3): 0.2543, (2, 2): 0.2459, (2, 3): 0.6995,
+}
+
+# Week rescale: expected breakouts = a + b * sum(prob) + c * drift.
+REG_A = -4.2175
+REG_B = 1.5745
+REG_C = 15.0193
+
+FADED_PROB = 0.01
 
 
-def median(vals):
-    vals = sorted(vals)
-    return vals[len(vals) // 2] if vals else 0.0
+def median(values):
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2] if ordered else 0.0
 
 
-def log_slope(vals):
-    """Log-linear slope of a list of positive counts, in order."""
-    if len(vals) < 2:
+def ols_slope(xs, ys):
+    n = len(xs)
+    if n < 2:
         return 0.0
-    xs = list(range(len(vals)))
-    ys = [math.log(v) for v in vals]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
+    mx = sum(xs) / n
+    my = sum(ys) / n
     den = sum((x - mx) ** 2 for x in xs)
     if den == 0:
         return 0.0
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def project(med3, rate, need):
-    r = min(max(rate, 0.0), MAX_RATE)
+def project(base, rate):
+    """30-day geometric sum of daily visits growing at `rate` from `base`."""
+    r = min(max(rate, 0.0), SLOPE_CAP)
     if r <= 1e-9:
-        return med3 * 30.0 / need
-    return med3 * ((1.0 + r) ** 30 - 1.0) / r / need
-
-
-def age_group(game, nz):
-    if game["days_since_release"] >= 14:
-        return "NL"
-    if nz == 1:
-        return "L1"
-    if nz == 2:
-        return "L2"
-    if nz <= 5:
-        return "L35"
-    return "L6"
+        return base * 30.0
+    return base * ((1.0 + r) ** 30 - 1.0) / r
 
 
 def game_features(game):
-    """Ratio, min-half-slope ratio, age group, quality inputs."""
-    nz_days = [v for v in game["daily_visits"] if v > 0]
-    nz = len(nz_days)
-    med = median(nz_days)
-    cap = SPIKE_CAP * med if med > 0 else 0.0
-    capped = [min(v, cap) for v in nz_days]
-    med3 = median(capped[-3:])
+    """Per-game signals, computed from the 14 daily counts only."""
+    daily = game["daily_visits"]
+    nz = [v for v in daily if v > 0]
+    n = len(nz)
+    base = median(nz[-3:]) if nz else 0.0
+    if n >= 2:
+        slope = ols_slope(list(range(n)), [math.log(v) for v in nz])
+    else:
+        slope = 0.0
+    half = n // 2
+    if half >= 2:
+        s1 = ols_slope(list(range(half)), [math.log(v) for v in nz[:half]])
+    else:
+        s1 = slope
+    if n - half >= 2:
+        s2 = ols_slope(list(range(n - half)), [math.log(v) for v in nz[half:]])
+    else:
+        s2 = slope
+    smin = min(s1, s2)
     need = max(1, 100000 - game["visits"])
-
-    full = log_slope(capped)
-    half = nz // 2
-    first = log_slope(capped[:half]) if half >= 2 else full
-    second = log_slope(capped[half:]) if (nz - half) >= 2 else full
-    sustained = min(first, second)
-
-    ratio_min = project(med3, sustained, need)
-    ratio_full = project(med3, full, need)
-    ratio = ratio_full if nz < 6 else ratio_min
+    ratio = project(base, slope) / need
+    ratio_min = project(base, smin) / need
+    ups = sum(1 for a, b in zip(nz, nz[1:]) if b > a)
+    upfrac = ups / max(1, n - 1) if n >= 2 else 0.0
+    peak = max(nz) if nz else 0.0
+    last_mean = sum(nz[-3:]) / len(nz[-3:]) if nz else 0.0
+    ordered = sorted(nz)
+    spike2 = ordered[-1] / max(ordered[-2], 1) if len(ordered) >= 2 else 1.0
+    fade2 = last_mean / max(peak, 1.0) if nz else 0.0
+    spike = peak / max(median(nz), 1.0) if nz else 0.0
+    fade = last_mean / max(peak, 1.0) if nz else 0.0
+    fav = game["favorites"] / max(game["visits"], 1)
     return {
         "id": game["id"],
-        "nz": nz,
+        "nz": n,
+        "x1": nz[0] if nz else 0,
         "ratio": ratio,
         "ratio_min": ratio_min,
-        "group": age_group(game, nz),
-        "launch": game["days_since_release"] < 14,
-        "fav": game["favorites"] / max(game["visits"], 1),
+        "up": upfrac,
+        "spike2": spike2,
+        "fade2": fade2,
+        "spike": spike,
+        "fade": fade,
+        "fav": fav,
         "sess": game["avg_session_min"],
     }
 
 
-def bin_index(ratio):
-    for i in range(len(EDGES) - 1):
-        if EDGES[i] <= ratio < EDGES[i + 1]:
-            return i
-    return len(EDGES) - 2
+def ratio_band(r):
+    if r < 0.5:
+        return 0
+    if r < 1.0:
+        return 1
+    if r < 2.0:
+        return 2
+    if r < 5.0:
+        return 3
+    return 4
 
 
-def curve_prob(group, ratio, viral):
-    """Ratio -> probability: binned curve, or log-interpolated in viral weeks."""
-    probs = TABLE[group]
-    if not viral:
-        return probs[bin_index(ratio)]
-    if ratio <= CENTERS[0]:
-        return probs[0]
-    if ratio >= CENTERS[-1]:
-        return probs[-1]
-    lr = math.log(ratio)
-    for i in range(len(CENTERS) - 1):
-        if CENTERS[i] <= ratio < CENTERS[i + 1]:
-            t = (lr - math.log(CENTERS[i])) / (
-                math.log(CENTERS[i + 1]) - math.log(CENTERS[i])
-            )
-            # Geometric (log-probability) interpolation: the ratio axis is
-            # logarithmic, so blending log-probabilities keeps the curve
-            # consistent across bins whose rates differ by 10x or more.
-            return math.exp(
-                math.log(max(probs[i], 1e-9)) * (1.0 - t)
-                + math.log(max(probs[i + 1], 1e-9)) * t
-            )
-    return probs[-1]
+def up_band(u):
+    if u < 0.5:
+        return 0
+    if u < 0.65:
+        return 1
+    return 2
 
 
-def quality(fav, sess):
-    qf = max(fav, 0.005) / 0.05
-    qs = max(sess, 1.0) / 13.5
-    return min(3.0, max(0.33, math.sqrt(qf * qs)))
+def adequacy(feat):
+    """Growth adequacy: full slope for young games, weaker half for old."""
+    if feat["nz"] <= 4:
+        return feat["ratio"]
+    return feat["ratio_min"]
 
 
-# --- exact expected score under the competition's scoring formula ---
+def quality(feat):
+    """Favorites/session nudge, tightly capped so it never swamps growth."""
+    qf = (max(feat["fav"], 0.005) / 0.05) ** 0.3
+    qs = (max(feat["sess"], 1.0) / 13.5) ** 0.5
+    qf = min(1.4, max(0.7, qf))
+    qs = min(1.3, max(0.8, qs))
+    return qf * qs
 
-W = [1.0 / math.log2(i + 1) for i in range(1, 61)]
-WC = [0.0]
-for _w in W:
-    WC.append(WC[-1] + _w)
+
+def probability(feat):
+    """Breakout probability for one eligible game."""
+    if feat["nz"] == 1:
+        xb = 0 if feat["x1"] < 300 else (1 if feat["x1"] < 800 else 2)
+        fb = 0 if feat["fav"] < 0.05 else 1
+        return min(0.9, max(0.001, FIRSTDAY[(xb, fb)]))
+    if feat["spike2"] >= 1.8 and feat["fade2"] < 0.7:
+        return FADED_PROB
+    r = adequacy(feat)
+    key = (ratio_band(r), up_band(feat["up"]), 0 if feat["nz"] <= 4 else 1)
+    p = GROWER.get(key, GLOBAL_RATE)
+    if feat["spike"] >= 2.0 and feat["fade"] >= 0.7:
+        sb = 1 if feat["spike"] < 3.0 else 2
+        fb = 2 if feat["fade"] < 0.9 else 3
+        p = max(p, SURGE[(sb, fb)] * SURGE_WEIGHT)
+    return min(0.9, max(0.001, p * quality(feat)))
 
 
-def expected_scores(top_ps, lam_out):
-    """Expected score for picking k = 1..len(top_ps), best-first order.
+def platform_drift(games):
+    """Log-linear slope of the platform's total daily visits.
 
-    top_ps: rescaled probabilities of the top picks, in rank order.
-    lam_out: expected breakouts among the games not picked (Poisson).
+    Uses however many days the snapshot actually carries (14 on real
+    snapshots, 7 on the brief's example); missing trailing days are not
+    treated as zeros.
     """
-    n = len(top_ps)
+    ndays = max((len(game["daily_visits"]) for game in games), default=0)
+    totals = [0] * ndays
+    for game in games:
+        daily = game["daily_visits"]
+        for i, v in enumerate(daily):
+            totals[i] += v
+    return ols_slope(list(range(ndays)), [math.log(max(t, 1)) for t in totals])
+
+
+def expected_scores(probs, lam_out):
+    """Expected score for keeping k=1..len(probs) picks, best first.
+
+    Breakouts outside the list are modelled as Poisson(lam_out); the
+    expectation is exact by enumerating which of the kept picks break out.
+    """
+    n = len(probs)
+    weights = [1.0 / math.log2(i + 1) for i in range(1, 61)]
+    cum = [0.0]
+    for w in weights:
+        cum.append(cum[-1] + w)
     pois = []
     for b in range(41):
         if lam_out > 0:
@@ -229,106 +255,87 @@ def expected_scores(top_ps, lam_out):
     for k in range(1, n + 1):
         for cnt in range(0, k + 1):
             denom[(k, cnt)] = sum(
-                pb / WC[min(max(k, cnt + b), 10)] for b, pb in enumerate(pois)
+                pb / cum[min(max(k, cnt + b), 10)] for b, pb in enumerate(pois)
             )
     out = []
     for k in range(1, n + 1):
         tot = 0.0
         for mask in range(1 << k):
-            prob = 1.0
+            pr = 1.0
             num = 0.0
             cnt = 0
             for i in range(k):
                 if mask >> i & 1:
-                    prob *= top_ps[i]
-                    num += W[i]
+                    pr *= probs[i]
+                    num += weights[i]
                     cnt += 1
                 else:
-                    prob *= 1.0 - top_ps[i]
-            if prob == 0.0 or num == 0.0:
+                    pr *= 1.0 - probs[i]
+            if pr == 0.0 or num == 0.0:
                 continue
-            tot += prob * num * denom[(k, cnt)]
+            tot += pr * num * denom[(k, cnt)]
         out.append(tot)
     return out
 
 
-def rank_snapshot(snapshot):
-    games = snapshot.get("games", [])
-    if not games:
+def solve(snapshot):
+    """Rank the eligible games of one snapshot, likeliest breakout first."""
+    games = snapshot["games"]
+    ndays = max((len(g["daily_visits"]) for g in games), default=0)
+    drift = platform_drift(games)
+    # The gate was fitted on full 14-day platform drift; a shorter
+    # snapshot (the brief's 7-day example) carries no week-kind signal,
+    # so the gate only applies to full-length snapshots.
+    if ndays >= 14 and drift < GATE_DRIFT:
         return []
-
-    # Platform drift: log-linear slope of the platform's summed daily visits.
-    # Use the longest series in the snapshot: if any game carried a longer
-    # history than the first game, sizing totals from games[0] would crash
-    # (or silently drop days) on the longer series.
-    n_days = max(len(g["daily_visits"]) for g in games)
-    totals = [0] * n_days
-    for g in games:
-        for j, v in enumerate(g["daily_visits"]):
-            totals[j] += v
-    drift = log_slope([max(t, 1) for t in totals])
-    if drift < DRIFT_GATE:
-        return []  # no-breakout week: the empty list is the only pass
-
     feats = []
-    for g in games:
-        if g["visits"] >= 25000:
+    for game in games:
+        if game["visits"] >= 25000:
             continue
-        feats.append(game_features(g))
+        feats.append(game_features(game))
     if not feats:
         return []
-
-    n_strong = sum(1 for f in feats if f["ratio_min"] >= 1 and f["nz"] >= 4)
-    viral = n_strong >= VIRAL_NSTRONG
-
-    probs = []
-    for f in feats:
-        p = curve_prob(f["group"], f["ratio"], viral)
-        p = min(0.9, p * quality(f["fav"], f["sess"]))
-        if f["launch"]:
-            cap = LAUNCH_CAP.get(f["nz"], LAUNCH_CAP_REST)
-            if viral:
-                cap = min(0.9, cap * VIRAL_CAP_MULT)
-            p = min(p, cap)
-        probs.append(min(0.99, max(0.001, p)))
-
-    if n_strong > 0:
-        total = sum(probs)
-        if total > 0:
-            factor = (RESCALE * n_strong) / total
-            probs = [p * factor for p in probs]
-
+    probs = [probability(f) for f in feats]
+    total = sum(probs)
+    if total > 0:
+        est = max(0.5, REG_A + REG_B * total + REG_C * drift)
+        factor = min(3.0, max(0.3, est / total))
+        probs = [min(0.95, p * factor) for p in probs]
     order = sorted(range(len(probs)), key=lambda i: -probs[i])
-    top = order[:10]
-    top_ps = [min(0.99, probs[i]) for i in top]
+    top = [feats[i] for i in order[:10]]
+    top_probs = [probs[i] for i in order[:10]]
     best_k = 1
-    best_es = None
-    for kk in range(1, len(top) + 1):
-        lam_out = max(0.0, sum(min(0.99, probs[i]) for i in order[kk:]))
-        es = expected_scores(top_ps, lam_out)
-        if best_es is None or es[kk - 1] > best_es:
-            best_es = es[kk - 1]
-            best_k = kk
-    return [feats[i]["id"] for i in top[:best_k]]
+    best_score = -1.0
+    for k in range(1, len(top) + 1):
+        lam_out = max(0.0, sum(probs[i] for i in order[k:]))
+        scores = expected_scores(top_probs, lam_out)
+        if scores[k - 1] > best_score:
+            best_score = scores[k - 1]
+            best_k = k
+    return [g["id"] for g in top[:best_k]]
 
 
 def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for name in sorted(os.listdir(INPUT_DIR)):
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        names = sorted(os.listdir(in_dir))
+    except OSError:
+        return 0
+    os.makedirs(out_dir, exist_ok=True)
+    for name in names:
         if not name.endswith(".in"):
             continue
-        case_id = name[: -len(".in")]
-        with open(os.path.join(INPUT_DIR, name), "r", encoding="utf-8") as fh:
+        case_id = name[:-3]
+        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
             snapshot = json.load(fh)
-        ranked = rank_snapshot(snapshot)
-        out_path = os.path.join(OUTPUT_DIR, case_id + ".out")
-        # Write via a temp file so a crash never leaves a partial answer.
-        tmp_path = out_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump({"ranked": ranked}, fh)
-            fh.write("\n")
-        os.replace(tmp_path, out_path)
+        ranked = solve(snapshot)
+        with open(
+            os.path.join(out_dir, case_id + ".out"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write(json.dumps({"ranked": ranked}) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
